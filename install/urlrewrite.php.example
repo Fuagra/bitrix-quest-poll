@@ -1,0 +1,38 @@
+<?php
+/**
+ * Правила обработки адресов (urlrewrite.php)
+ *
+ * Достаточный минимум для квеста. В боевом проекте здесь же было
+ * catch-all-правило поддоменов для мультиязычности (стороннее решение
+ * dev2fun.multidomain) — в этой версии оно намеренно исключено.
+ */
+
+$arUrlRewrite = [
+	// Прохождение квеста по коду доступа: /quests/create/CODE/
+	// (параметр ELEMENT_CODE — первый источник токена в class.php;
+	//  запасной вариант без ЧПУ: /quests/create/?CODE=...)
+	array(
+		"CONDITION" => "#^/quests/create/([a-zA-Z0-9_-]+)/#",
+		"RULE"      => "ELEMENT_CODE=\$1",
+		"ID"        => "",
+		"PATH"      => "/quests/create/index.php",
+	),
+	// Универсальное правило: страница = index.php в папке
+	array(
+		"CONDITION" => "#^/quests/([a-zA-Z0-9_-]+)/#",
+		"RULE"      => "",
+		"ID"        => "",
+		"PATH"      => "/quests/\$1/index.php",
+	),
+];
+
+// В /quests/create/index.php компонент подключается примерно так:
+//
+//   $APPLICATION->IncludeComponent("custom:poll_quest", ".default", [
+//       "SEF_MODE"            => "Y",
+//       "SEF_FOLDER"          => "/quests/create/",
+//       "POLLS_IBLOCK_ID"     => 13,   // Купленный квест
+//       "QUESTIONS_IBLOCK_ID" => 12,   // Вопросы
+//       "REVIEWS_IBLOCK_ID"   => 10,   // Отзывы (0 — не проверять)
+//       "TOKEN_PARAM"         => "CODE",
+//   ], false);

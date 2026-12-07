@@ -1,0 +1,210 @@
+<?
+/**
+ * Обработчики событий sale (init.php)
+ *
+ * Цепочка покупки:
+ *   1. OnBasketAdd              — в корзине всегда держим один товар
+ *   2. OnSaleStatusOrderChange  — при переводе заказа в статус "F" (Выполнен)
+ *      создаётся карточка "Купленный квест" с уникальным кодом доступа,
+ *      делается снапшот списка вопросов, ссылка уходит покупателю на почту
+ *      и дублируется в свойство заказа LINK.
+ *
+ * Почему снапшот вопросов: квест в каталоге может отредактироваться после
+ * покупки, а покупатель проходит версию, зафиксированную на момент покупки.
+ *
+ * Перед использованием:
+ *   - задать PURCHASED_QUEST_IBLOCK_ID (инфоблок "Купленный квест");
+ *   - создать в заказе свойства с кодами EMAIL и LINK;
+ *   - создать почтовое событие QUEST_LINK с шаблонами для нужных языков.
+ *
+ * Примечание: в боевом проекте каталог был мультиязычным (торговые
+ * предложения = языки), здесь эта часть намеренно упрощена до одного языка.
+ */
+
+use Bitrix\Main\Loader;
+use Bitrix\Main\EventManager;
+use Bitrix\Sale;
+use Bitrix\Sale\Order;
+
+define('PURCHASED_QUEST_IBLOCK_ID', 13); // TODO: ID инфоблока "Купленный квест"
+
+/* ---------------------------------------------------------------------------
+ * 1. Одна позиция в корзине
+ * ------------------------------------------------------------------------- */
+
+AddEventHandler("sale", "OnBasketAdd", "RestrictBasketToOneItem");
+function RestrictBasketToOneItem($ID)
+{
+	if (!Loader::includeModule("sale")) return;
+
+	$fUserId = Sale\Fuser::getId();
+	$siteId  = SITE_ID;
+
+	$basket = Sale\Basket::loadItemsForFUser($fUserId, $siteId);
+
+	$newItem = $basket->getItemById($ID);
+	if (!$newItem) return;
+
+	foreach ($basket as $basketItem) {
+		if ($basketItem->getId() == $ID) {
+			$basketItem->setField('QUANTITY', 1);
+		} else {
+			$basketItem->delete();
+		}
+	}
+
+	$basket->save();
+}
+
+/* ---------------------------------------------------------------------------
+ * 2. Создание карточки купленного квеста при оплате
+ * ------------------------------------------------------------------------- */
+
+EventManager::getInstance()->addEventHandler(
+	"sale",
+	"OnSaleStatusOrderChange",
+	"OnOrderStatusChangedToFinished"
+);
+
+function OnOrderStatusChangedToFinished(\Bitrix\Main\Event $event)
+{
+	$parameters = $event->getParameters();
+
+	$order = $parameters['ENTITY'] ?? null;
+	if (!$order instanceof Order) {
+		return;
+	}
+
+	$orderId   = $order->getId();
+	$newStatus = $order->getField('STATUS_ID');
+
+	if (!$orderId || !$newStatus) {
+		return;
+	}
+
+	// Обрабатываем только смену статуса на "F" (Выполнен)
+	if ($newStatus !== 'F') {
+		return;
+	}
+
+	Loader::includeModule('sale');
+	Loader::includeModule('catalog');
+	Loader::includeModule('iblock');
+
+	$propertyCollection = $order->getPropertyCollection();
+
+	// Идемпотентность: если ссылка уже записана в свойство LINK — выходим,
+	// чтобы повторная смена статуса не создала вторую карточку
+	foreach ($propertyCollection as $property) {
+		if ($property->getField('CODE') === 'LINK' && $property->getValue()) {
+			return;
+		}
+	}
+
+	$basket = $order->getBasket();
+	if (!$basket) {
+		return;
+	}
+
+	$items = $basket->getBasketItems();
+	if (count($items) === 0) {
+		return;
+	}
+
+	// В корзине гарантированно один товар (см. RestrictBasketToOneItem)
+	$item      = reset($items);
+	$productId = $item->getProductId();
+
+	// Если куплено торговое предложение — поднимаемся к родительскому квесту
+	$parent = \CCatalogSku::GetProductInfo($productId);
+	$sourceElementId = $parent ? $parent['ID'] : $productId;
+
+	$res = \CIBlockElement::GetByID($sourceElementId);
+	if (!$res || !($element = $res->GetNextElement())) {
+		return;
+	}
+
+	$fields = $element->GetFields();
+	$props  = $element->GetProperties();
+
+	// Снапшот вопросов на момент покупки
+	$questions = $props['QUESTIONS']['VALUE'] ?? null;
+
+	// Почта покупателя: сначала свойство с кодом EMAIL, fallback — свойство №2
+	$email = '';
+	foreach ($propertyCollection as $property) {
+		if ($property->getField('CODE') === 'EMAIL') {
+			$email = $property->getValue();
+			break;
+		}
+	}
+	if (!$email) {
+		$prop = $propertyCollection->getItemByOrderPropertyId(2);
+		if ($prop) {
+			$email = $prop->getValue();
+		}
+	}
+
+	$code = generateRandomCode(20);
+
+	$el = new \CIBlockElement;
+	$arLoadProductArray = [
+		"IBLOCK_ID"         => PURCHASED_QUEST_IBLOCK_ID,
+		"NAME"              => $fields["NAME"] . " " . $code,
+		"ACTIVE"            => "Y",
+		"CODE"              => $code, // уникальный код доступа — часть URL
+		"PROPERTY_VALUES"   => [
+			"QUEST"    => $sourceElementId,
+			"QUESTIONS" => $questions,
+			"EMAIL"    => $email,
+		],
+	];
+
+	$newElementId = $el->Add($arLoadProductArray);
+	if ($newElementId) {
+		// Ссылка на прохождение
+		$elementUrl = '';
+		$resUrl = \CIBlockElement::GetByID($newElementId);
+		if ($elementData = $resUrl->GetNext()) {
+			$elementUrl = $elementData['DETAIL_PAGE_URL'] ?? '/quests/create/' . $code . '/';
+		}
+
+		// Записываем ссылку в свойство заказа и отправляем письмо
+		foreach ($propertyCollection as $property) {
+			if ($property->getField('CODE') === 'LINK') {
+				$property->setValue($elementUrl);
+				$arFields = [
+					"EMAIL" => $email,
+					"LINK"  => $elementUrl,
+				];
+				CEvent::Send("QUEST_LINK", SITE_ID, $arFields);
+				break;
+			}
+		}
+
+		$result = $order->save();
+		if (!$result->isSuccess()) {
+			file_put_contents(
+				$_SERVER['DOCUMENT_ROOT'] . '/upload/order_save_error.log',
+				implode("\n", $result->getErrorMessages()) . "\n",
+				FILE_APPEND
+			);
+		}
+	} else {
+		file_put_contents(
+			$_SERVER['DOCUMENT_ROOT'] . '/upload/order_create_error.log',
+			"Ошибка создания элемента: " . $el->LAST_ERROR . "\n",
+			FILE_APPEND
+		);
+	}
+}
+
+function generateRandomCode($length = 20)
+{
+	$chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+	$code = '';
+	for ($i = 0; $i < $length; $i++) {
+		$code .= $chars[random_int(0, strlen($chars) - 1)];
+	}
+	return $code;
+}
